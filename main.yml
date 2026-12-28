@@ -1,0 +1,154 @@
+name: APK Derle V26
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: 3.27.4
+
+      - name: Gradle genel duzeltme
+        run: |
+          mkdir -p ~/.gradle/init.d
+          cat > ~/.gradle/init.d/fix.gradle <<'GRADLE'
+          allprojects {
+            configurations.all {
+              resolutionStrategy.force 'androidx.work:work-runtime-ktx:2.8.1', 'androidx.work:work-runtime:2.8.1'
+            }
+          }
+          GRADLE
+          cat ~/.gradle/init.d/fix.gradle
+
+      - name: Zip dosyasini ac ve kodu duzelt
+        run: |
+          Z=$(ls *.zip | head -1)
+          echo "Kullanilan zip: $Z"
+          unzip -q "$Z" -d src
+          D=$(dirname "$(find src -name pubspec.yaml -not -path '*/.*' | head -1)")
+          mv "$D" app
+          cd app
+          sed -i 's/NetworkType\.notRequired/NetworkType.not_required/g' lib/core/background.dart
+          grep -rl 'LocationSettings(accuracy' lib | xargs -r sed -i -E 's/locationSettings: const LocationSettings\(accuracy: (LocationAccuracy\.[a-zA-Z]+), timeLimit: (Duration\(seconds: [0-9]+\))\)/desiredAccuracy: \1, timeLimit: const \2/g'
+          sed -i '/bottom: const TabBar/ s/GlassAppBar(/AppBar(/' lib/screens/takip_screen.dart
+          python3 - <<'PYFIX'
+          import pathlib, re
+          need = {
+              "dart:async": r"\b(TimeoutException|Timer|StreamSubscription|StreamController|Completer|unawaited)\b",
+              "dart:convert": r"\b(jsonDecode|jsonEncode|utf8|base64Decode|base64Encode|LineSplitter)\b",
+              "dart:io": r"\b(SocketException|HttpClient|Platform\.is[A-Z]\w*|File\(|Directory\()",
+          }
+          for p in sorted(pathlib.Path("lib").rglob("*.dart")):
+              s = p.read_text()
+              orig = s
+              body = re.sub(r"^import .*$", "", s, flags=re.M)
+              adds = []
+              for lib, pat in need.items():
+                  if ("'" + lib + "'") in s:
+                      continue
+                  if re.search(pat, body):
+                      adds.append("import '" + lib + "';")
+              if p.as_posix() == "lib/core/notification_service.dart":
+                  if "hijri.dart" not in s and "toHijri" in body:
+                      adds.append("import 'hijri.dart' show toHijri;")
+                  if "'dart:ui'" not in s and re.search(r"\bColor\b", body) and "flutter/material.dart" not in s:
+                      adds.append("import 'dart:ui' show Color;")
+              if adds:
+                  s = "\n".join(adds) + "\n" + s
+                  p.write_text(s)
+                  print("import eklendi:", p, adds)
+          PYFIX
+          python3 - <<'PYEZ'
+          import pathlib
+          p = pathlib.Path("lib/screens/ezber_screen.dart")
+          if p.exists():
+              s = p.read_text()
+              s = s.replace("final Widget Function(QuranData) build;\n  const _Loading(this.build);", "final Widget Function(QuranData) builder;\n  const _Loading(this.builder);")
+              s = s.replace("s.hasData ? build(s.data!) :", "s.hasData ? builder(s.data!) :")
+              p.write_text(s)
+          PYEZ
+
+      - name: Android klasorunu olustur ve ayarla
+        working-directory: app
+        run: |
+          flutter create . --project-name saffa_ezan_vakti --org com.saffa --platforms=android
+          flutter pub get
+          PC="${PUB_CACHE:-$HOME/.pub-cache}"
+          find "$PC/hosted" -path '*/android/build.gradle*' -print0 | xargs -0 sed -i -E 's/flutter\.compileSdkVersion/35/g; s/flutter\.minSdkVersion/21/g; s/flutter\.targetSdkVersion/35/g; /ndkVersion.*flutter\.ndkVersion/d'
+          python3 - <<'PYNS'
+          import os, pathlib, re
+          pc = pathlib.Path(os.environ.get("PUB_CACHE") or (pathlib.Path.home() / ".pub-cache")) / "hosted"
+          for g in pc.glob("*/*/android/build.gradle"):
+              s = g.read_text()
+              if re.search(r"^\s*namespace\b", s, re.M):
+                  continue
+              m = g.parent / "src/main/AndroidManifest.xml"
+              if not m.exists():
+                  continue
+              pk = re.search(r'package="([^"]+)"', m.read_text())
+              if not pk:
+                  continue
+              s2 = re.sub(r"(android\s*\{)", lambda x: x.group(1) + "\n    namespace '" + pk.group(1) + "'", s, count=1)
+              g.write_text(s2)
+              print("namespace eklendi:", g, pk.group(1))
+          PYNS
+          bash tool/install_sounds.sh
+          python3 tool/patch_android.py
+          python3 - <<'PYEOF'
+          import pathlib, re
+          g = pathlib.Path("android/app/build.gradle")
+          kts = not g.exists()
+          if kts:
+              g = pathlib.Path("android/app/build.gradle.kts")
+          s = g.read_text()
+          s = re.sub(r"minSdk\s*=?\s*flutter\.minSdkVersion", "minSdk = 24", s)
+          s = re.sub(r"compileSdk\s*=?\s*flutter\.compileSdkVersion", "compileSdk = 35", s)
+          flag = "isCoreLibraryDesugaringEnabled = true" if kts else "coreLibraryDesugaringEnabled true"
+          if "ibraryDesugaringEnabled" not in s:
+              s = s.replace("compileOptions {", "compileOptions {\n        " + flag, 1)
+          if kts:
+              extra = '\ndependencies {\n    add("coreLibraryDesugaring", "com.android.tools:desugar_jdk_libs:2.0.4")\n}\nconfigurations.all {\n    exclude(group = "androidx.work", module = "work-runtime-ktx")\n}\n'
+          else:
+              extra = "\ndependencies {\n    coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.0.4'\n}\nconfigurations.all {\n    exclude group: 'androidx.work', module: 'work-runtime-ktx'\n}\n"
+          g.write_text(s + extra)
+          for name in ("settings.gradle", "settings.gradle.kts"):
+              p = pathlib.Path("android") / name
+              if p.exists():
+                  t = p.read_text()
+                  t = re.sub(r'(org\.jetbrains\.kotlin\.android"[^\n]*?version\s*\(?\s*")[0-9][0-9.]*(")', r'\g<1>2.1.0\2', t)
+                  p.write_text(t)
+          gp = pathlib.Path("android/gradle.properties")
+          gp.write_text(gp.read_text() + "\nkotlin.jvm.target.validation.mode=warning\n")
+          m = pathlib.Path("android/app/src/main/AndroidManifest.xml")
+          t = re.sub(r'android:label="[^"]*"', 'android:label="Saffa Ezan Vakti"', m.read_text(), count=1)
+          m.write_text(t)
+          PYEOF
+          dart run flutter_launcher_icons || true
+          dart run flutter_native_splash:create || true
+
+      - name: APK derle
+        working-directory: app
+        run: flutter build apk --release
+
+      - name: APK'yi indirilebilir yap
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/app/outputs/flutter-apk/app-release.apk SaffaEzanVakti.apk
+          gh release create "apk-${{ github.run_number }}" SaffaEzanVakti.apk \
+            --title "Saffa Ezan Vakti ${{ github.run_number }}" --notes "Otomatik derleme"
